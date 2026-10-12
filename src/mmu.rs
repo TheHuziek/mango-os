@@ -35,7 +35,7 @@ impl PageTable {
         phys_addr: u64,
         flags: PteFlags,
         // Se acepta un closure que entregue un frame físico (u64) o None si no hay memoria
-        allocator: &mut impl FnMut() -> Option<u64>,
+        allocator: &mut impl FnMut() -> Option<usize>,
     ) -> Result<(), &'static str> {
         // Extraer los 3 índices de 9 bits para Sv39
         let vpn2 = ((virt_addr >> 30) & 0x1FF) as usize;
@@ -61,7 +61,7 @@ impl PageTable {
 
                 // Configurar el PTE para apuntar a la nueva tabla (V=1, permisos=0)
                 let ppn = new_frame_phys >> 12;
-                pte.set(ppn, PteFlags::VALID);
+                pte.set(ppn as u64, PteFlags::VALID);
             }
 
             // Mover el puntero de la tabla actual al siguiente nivel
