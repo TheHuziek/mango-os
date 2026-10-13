@@ -1,9 +1,18 @@
 use core::fmt::{self, Write};
+// Ejemplo de redefinición del puntero base del UART en Rust
+const UART_VIRT_BASE: usize = 0xFFFF_FFFF_1000_0000;
+
+
 #[derive(Debug)]
 pub struct Uart {
     uart_base: usize,
 }
 impl Uart {
+    pub fn write_uart(&mut self, c: u8) {
+    let uart_tx_reg = UART_VIRT_BASE as *mut u8;
+    // Escribir directamente al registro virtual
+    unsafe {core::ptr::write_volatile(uart_tx_reg, c)};
+}
     pub fn new(uart_base: usize) -> Self {
         Uart {
             uart_base: uart_base,

@@ -26,7 +26,15 @@ const PLIC_STHRESHOLD: usize = PLIC_BASE + 0x20_1000;
 const PLIC_SCLAIM: usize = PLIC_BASE + 0x20_1004;
 // La dirección de memoria donde QEMU mapea el UART 16550A
 const UART_BASE: usize = 0x1000_0000;
+// Ejemplo de redefinición del puntero base del UART en Rust
+const UART_VIRT_BASE: usize = 0xFFFF_FFFF_1000_0000;
 
+ fn write_uart(c: u8) {
+    let uart_tx_reg = UART_VIRT_BASE as *mut u8;
+    // Escribir directamente al registro virtual
+    unsafe {
+    core::ptr::write_volatile(uart_tx_reg, c)};
+}
 #[unsafe(no_mangle)]
 pub extern "C" fn rust_main(_hartid: usize, dtb: usize) -> ! {
     let mut uart = Uart::new(UART_BASE);
@@ -90,12 +98,13 @@ pub extern "C" fn rust_main(_hartid: usize, dtb: usize) -> ! {
         rust_main as *const () as usize
     );
     let root_page=physical_allocator.alloc().unwrap();
-    unsafe {enable_mmu(root_page)};
+    enable_mmu(root_page);
+    writeln!(uart, "MMU habilitada con tabla raíz en {:#x}", root_page).unwrap();
     let page=unsafe { &mut *(root_page as *mut mmu::PageTable) };
-    page.map(0x1000_0000, 0x1000_0000, mmu::PteFlags::READ | mmu::PteFlags::WRITE | mmu::PteFlags::EXECUTE | mmu::PteFlags::VALID, &mut || physical_allocator.alloc()).unwrap();
+    page.map(UART_VIRT_BASE as u64, UART_BASE as u64, mmu::PteFlags::READ | mmu::PteFlags::WRITE | mmu::PteFlags::EXECUTE | mmu::PteFlags::VALID, &mut || physical_allocator.alloc()).unwrap();
     page.map(0x1000_1000, 0x1000_1000, mmu::PteFlags::READ | mmu::PteFlags::WRITE | mmu::PteFlags::EXECUTE | mmu::PteFlags::VALID, &mut || physical_allocator.alloc()).unwrap();
     page.map(0x1000_2000, 0x1000_2000, mmu::PteFlags::READ | mmu::PteFlags::WRITE | mmu::PteFlags::EXECUTE | mmu::PteFlags::VALID, &mut || physical_allocator.alloc()). unwrap();
-    let _ = writeln!(uart, "MMU habilitada con tabla raíz en {:#x}", root_page);
+    // let _ = write_uarts( "MMU habilitada con tabla raíz en {:#x}", root_page);
     let _ = writeln!(uart, "Escribe algo! El kernel hara eco.");
     let _ = writeln!(uart, "el device tree esta en {:#x}", fdt.total_size());
     let _ = writeln!(uart, "el kernel termina en {:#x}", rust_main as *const () as usize);
@@ -136,7 +145,7 @@ fn uart_interrupt_handler() {
         if c == b'\r' {
             let _ = writeln!(uart, "");
         } else {
-            uart.put_char(c);
+            uart.write_uart(c);
         }
     }
 }

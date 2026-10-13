@@ -119,7 +119,7 @@ impl PageTableEntry {
 
 /// Habilita la MMU en modo Sv39.
 /// `root_table_physical_addr` debe estar alineada a 4KB (4096 bytes).
-pub unsafe fn enable_mmu(root_table_physical_addr: usize) {
+pub fn enable_mmu(root_table_physical_addr: usize) {
     // 1. Validar alineación
     assert!(root_table_physical_addr % 4096 == 0, "La tabla de páginas no está alineada a 4KB");
 
@@ -135,10 +135,10 @@ pub unsafe fn enable_mmu(root_table_physical_addr: usize) {
     let satp_val = mode | asid | ppn;
 
     // 4. Escribir en satp y purgar el TLB
-    asm!(
+    unsafe {asm!(
         "csrw satp, {0}",
         "sfence.vma", // Invalida las entradas antiguas en el caché de traducción
         in(reg) satp_val,
         options(nostack)
-    );
+    )};
 }
