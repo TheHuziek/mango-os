@@ -1,6 +1,6 @@
 use core::fmt::{self, Write};
 // Ejemplo de redefinición del puntero base del UART en Rust
-const UART_VIRT_BASE: usize = 0xFFFF_FFFF_1000_0000;
+const UART_VIRT_BASE: usize = 0x1000_0000;
 
 
 #[derive(Debug)]

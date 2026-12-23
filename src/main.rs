@@ -10,11 +10,12 @@ global_asm!(include_str!("asm/trapvector.S"));
 unsafe extern "C" {
     fn trap_vector();
 }
-mod mmu;
-use crate::mmu::enable_mmu;
+mod shell;
+use crate::shell::{MinimalShell, RxRingBuffer};
 mod physical_allocator;
 mod uart;
 use crate::uart::Uart;
+use crate::shell::uart_poll_rx;
 //use fdt::Fdt;
 //inicializar el plic
 const PLIC_BASE: usize = 0x0c00_0000;
@@ -28,6 +29,8 @@ const PLIC_SCLAIM: usize = PLIC_BASE + 0x20_1004;
 const UART_BASE: usize = 0x1000_0000;
 // Ejemplo de redefinición del puntero base del UART en Rust
 const UART_VIRT_BASE: usize = 0xFFFF_FFFF_1000_0000;
+
+static RX_RING: RxRingBuffer<256> = RxRingBuffer::new();
 
 
 #[unsafe(no_mangle)]
@@ -67,7 +70,7 @@ pub extern "C" fn rust_main(_hartid: usize, dtb: usize) -> ! {
     let mut physical_allocator: physical_allocator::PhysicalAllocator =
         physical_allocator::PhysicalAllocator::new();
     // 2. Encontrar el final real del kernel en memoria
-    let kernel_end_addr = unsafe { rust_main as *const () as usize };
+    let kernel_end_addr = rust_main as *const () as usize ;
     for region in memory.regions() {
         let start = region.starting_address as usize;
         let size = region.size.unwrap_or(0);
@@ -78,7 +81,7 @@ pub extern "C" fn rust_main(_hartid: usize, dtb: usize) -> ! {
             } else {
                 align_up(start, 4096)
             };
-            let size_to_add = (start + size) - alloc_start;
+            let _size_to_add = (start + size) - alloc_start;
             physical_allocator.init_allocator(start, size, kernel_end_addr);
         // Aquí es donde enviarías 'start' y 'size' a tu Asignador Físico
         // (tu Free List o Bitmap) para inicializarlo.
@@ -93,30 +96,49 @@ pub extern "C" fn rust_main(_hartid: usize, dtb: usize) -> ! {
         rust_main as *const () as usize
     );
     let root_page=physical_allocator.alloc().unwrap();
-    enable_mmu(root_page);
-    uart= Uart::new(UART_VIRT_BASE);
-    let page = unsafe { &mut *(root_page as *mut mmu::PageTable) };
-    let mut alloc = || physical_allocator.alloc();
-    page.map(UART_VIRT_BASE as u64, UART_BASE as u64, mmu::PteFlags::READ | mmu::PteFlags::WRITE | mmu::PteFlags::EXECUTE | mmu::PteFlags::VALID, &mut alloc).unwrap();
-    page.map(0x1000_1000, 0x1000_1000, mmu::PteFlags::READ | mmu::PteFlags::WRITE | mmu::PteFlags::EXECUTE | mmu::PteFlags::VALID, &mut alloc).unwrap();
-    page.map(0x1000_2000, 0x1000_2000, mmu::PteFlags::READ | mmu::PteFlags::WRITE | mmu::PteFlags::EXECUTE | mmu::PteFlags::VALID, &mut alloc).unwrap();
+    // enable_mmu(root_page);
+    uart= Uart::new(UART_BASE);
+    // let page = unsafe { &mut *(root_page as *mut mmu::PageTable) };
+    // let mut alloc = || physical_allocator.alloc();
+    // page.map(UART_VIRT_BASE as u64, UART_BASE as u64, mmu::PteFlags::READ | mmu::PteFlags::WRITE | mmu::PteFlags::EXECUTE | mmu::PteFlags::VALID, &mut alloc).unwrap();
+    // page.map(0x1000_1000, 0x1000_1000, mmu::PteFlags::READ | mmu::PteFlags::WRITE | mmu::PteFlags::EXECUTE | mmu::PteFlags::VALID, &mut alloc).unwrap();
+    // page.map(0x1000_2000, 0x1000_2000, mmu::PteFlags::READ | mmu::PteFlags::WRITE | mmu::PteFlags::EXECUTE | mmu::PteFlags::VALID, &mut alloc).unwrap();
     // let _ = write_uarts( "MMU habilitada con tabla raíz en {:#x}", root_page);
-    let _ = writeln!(uart, "Escribe algo! El kernel hara eco.");
-    let _ = writeln!(uart, "el device tree esta en {:#x}", fdt.total_size());
-    let _ = writeln!(uart, "el kernel termina en {:#x}", rust_main as *const () as usize);
+    let time = read_time();
+    let _ = writeln!(uart, "Tiempo actual: {}", time);
     writeln!(uart, "MMU habilitada con tabla raíz en {:#x}", root_page).unwrap();
+    writeln!(uart, "satp: {}", read_satp()).unwrap();
+    run_shell(&mut uart); 
     loop {
         unsafe { asm!("wfi") }
+    }
+}
+fn read_satp() -> usize {
+    let val: usize;
+    unsafe { core::arch::asm!("csrr {}, satp", out(reg) val) };
+    val
+}
+
+pub fn run_shell(mut uart: &mut Uart) -> ! {
+    let mut shell = MinimalShell::<128>::new(uart_write_str, read_satp);
+    shell.prompt();
+
+    loop {
+        // 1. Drena el FIFO del UART (también puedes llamar esto desde el IRQ handler)
+        let _ = uart_poll_rx(uart, &RX_RING);
+        // 2. Avanza la máquina de estados de la shell
+        shell.tick(&RX_RING);
+        core::hint::spin_loop();
     }
 }
 fn align_up(addr: usize, align: usize) -> usize {
     (addr + align - 1) & !(align - 1)
 }
-// fn read_time() -> u64 {
-//     let mut time: u64;
-//     unsafe { core::arch::asm!("csrr {} ,time",out(reg) time) }
-//     time
-// }
+fn read_time() -> u64 {
+    let mut time: u64;
+    unsafe { core::arch::asm!("csrr {} ,time",out(reg) time) }
+    time
+}
 // // Leer el tiempo actual desde el registro CSR 'time' (solo lectura en S-mode)
 // fn sbi_timer_set(stime_value: u64) {
 //     let _error: isize;
@@ -134,7 +156,7 @@ fn align_up(addr: usize, align: usize) -> usize {
 // Este es el código que se ejecuta cada vez que ocurre una interrupción
 fn uart_interrupt_handler() {
     // Reutilizamos una sola instancia
-    let mut uart = Uart::new(UART_VIRT_BASE);
+    let mut uart = Uart::new(UART_BASE);
 
     // Leemos todos los caracteres disponibles en la FIFO
     while let Some(c) = uart.get_char() {
@@ -163,9 +185,9 @@ pub extern "C" fn rust_trap_handler() {
                 // 1. Reclamar (Claim) la interrupción en el PLIC
                 let irq = unsafe { core::ptr::read_volatile(PLIC_SCLAIM as *const u32) };
 
-                if irq == UART_IRQ {
-                    uart_interrupt_handler();
-                }
+                // if irq == UART_IRQ {
+                //     uart_interrupt_handler();
+                // }
 
                 // 2. Completar (Complete): Notificar al PLIC que la IRQ fue atendida
                 if irq != 0 {
@@ -177,7 +199,8 @@ pub extern "C" fn rust_trap_handler() {
             _ => {}
         }
     } else {
-        panic!("Unhandled exception");
+
+        panic!("Unhandled exception {}",code);
         // Manejar excepciones aquí
     }
 }
@@ -191,4 +214,8 @@ fn panic(info: &PanicInfo) -> ! {
     loop {
         unsafe { asm!("wfi") }
     }
+}
+fn uart_write_str(s: &str) {
+    // Ajusta al nombre real de tu función/singleton de UART en MangoOS
+    Uart::write_str(&mut Uart::new(UART_BASE), s);
 }

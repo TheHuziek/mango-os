@@ -1,84 +1,71 @@
-use core::ptr::{self, NonNull};
-
 const PAGE_SIZE: usize = 4096;
 
+// Esta estructura se escribirá al principio de cada marco físico libre de 4 KB.
 #[repr(C)]
 struct FreeBlock {
-    next: Option<NonNull<FreeBlock>>,
+    next: *mut FreeBlock,
 }
 
 pub struct PhysicalAllocator {
-    head: Option<NonNull<FreeBlock>>,
-    phys_offset: usize,
-    free_pages: usize,
+    head: *mut FreeBlock,
 }
 
-// Seguro solo si el acceso se serializa externamente (p. ej. SpinLock).
-unsafe impl Send for PhysicalAllocator {}
-
 impl PhysicalAllocator {
-    pub const fn new(phys_offset: usize) -> Self {
-        Self {
-            head: None,
-            phys_offset,
-            free_pages: 0,
+    // Inicializador constante para poder usarlo en una variable estática global
+    pub const fn new() -> Self {
+        PhysicalAllocator {
+            head: core::ptr::null_mut(),
         }
     }
-
-    #[inline]
-    const fn phys_to_virt_ptr(&self, phys_addr: usize) -> *mut FreeBlock {
-        phys_addr.wrapping_add(self.phys_offset) as *mut FreeBlock
-    }
-
-    #[inline]
-    const fn virt_to_phys_addr(&self, ptr: *mut FreeBlock) -> usize {
-        (ptr as usize).wrapping_sub(self.phys_offset)
-    }
-
     pub fn alloc(&mut self) -> Option<usize> {
-        let node = self.head?;
+        if self.head.is_null() {
+            return None; // Nos quedamos sin memoria física
+        }
+
         unsafe {
-            self.head = node.as_ref().next;
-        }
-        self.free_pages -= 1;
-        Some(self.virt_to_phys_addr(node.as_ptr()))
-    }
+            // Guardamos la dirección del bloque actual
+            let current_block = self.head;
 
-    /// # Safety
-    /// - `phys_addr` debe estar alineada a `PAGE_SIZE` y pertenecer a RAM mapeada en `phys_offset`.
-    /// - La página no debe estar ya en la lista libre ni en uso activo (evita double-free).
-    pub unsafe fn free(&mut self, phys_addr: usize) {
-        debug_assert!(phys_addr % PAGE_SIZE == 0, "Dirección física no alineada");
+            // Avanzamos la cabeza al siguiente bloque disponible
+            self.head = (*current_block).next;
 
-        let ptr = self.phys_to_virt_ptr(phys_addr);
-        ptr::write(ptr, FreeBlock { next: self.head });
-        self.head = NonNull::new(ptr);
-        self.free_pages += 1;
-    }
-
-    /// # Safety
-    /// El rango `[align_up(end_of_kernel, PAGE_SIZE), ram_start + ram_size)` debe ser RAM válida
-    /// y accesible bajo `phys_offset` durante la inicialización.
-    pub unsafe fn init_range(&mut self, ram_start: usize, ram_size: usize, end_of_kernel: usize) {
-        let start = Self::align_up(end_of_kernel.max(ram_start), PAGE_SIZE);
-        let end = ram_start.saturating_add(ram_size);
-
-        let mut addr = start;
-        while addr.saturating_add(PAGE_SIZE) <= end {
-            self.free(addr);
-            addr += PAGE_SIZE;
+            // Retornamos la dirección del bloque que acabamos de sacar
+            Some(current_block as usize)
         }
     }
+    pub unsafe fn free(&mut self, address: usize) { unsafe {
+        // 1. Validar que la dirección esté alineada a 4 KB
+        assert!(
+            address % PAGE_SIZE == 0,
+            "La dirección física no está alineada"
+        );
 
-    #[inline]
-    pub const fn align_up(addr: usize, align: usize) -> usize {
-        debug_assert!(align.is_power_of_two());
-        let mask = align - 1;
-        addr.saturating_add(mask) & !mask
+        // 2. Convertir la dirección física en un puntero a nuestro FreeBlock
+        let block = address as *mut FreeBlock;
+
+        // 3. Apuntar el 'next' de este nuevo bloque a la cabeza actual
+        (*block).next = self.head;
+
+        // 4. Actualizar la cabeza para que apunte a este nuevo bloque
+        self.head = block;
+    }}
+    pub fn init_allocator(&mut self, ram_start: usize, ram_size: usize, end_of_kernel: usize) {
+        let kernel_end = core::ptr::addr_of!(end_of_kernel) as usize;
+
+        // Calcular el primer bloque de 4 KB alineado DESPUÉS de tu kernel
+        let mut current_addr = PhysicalAllocator::align_up(kernel_end, PAGE_SIZE);
+        let end_addr = ram_start + ram_size;
+
+        unsafe {
+            while current_addr + PAGE_SIZE <= end_addr {
+                // Insertar cada marco en el asignador
+                self.free(current_addr);
+                current_addr += PAGE_SIZE;
+            }
+        }
     }
-
-    #[inline]
-    pub const fn free_pages(&self) -> usize {
-        self.free_pages
+    // Función auxiliar para alinear direcciones hacia arriba
+    pub fn align_up(addr: usize, align: usize) -> usize {
+        (addr + align - 1) & !(align - 1)
     }
 }
