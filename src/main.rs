@@ -29,12 +29,7 @@ const UART_BASE: usize = 0x1000_0000;
 // Ejemplo de redefinición del puntero base del UART en Rust
 const UART_VIRT_BASE: usize = 0xFFFF_FFFF_1000_0000;
 
- fn write_uart(c: u8) {
-    let uart_tx_reg = UART_VIRT_BASE as *mut u8;
-    // Escribir directamente al registro virtual
-    unsafe {
-    core::ptr::write_volatile(uart_tx_reg, c)};
-}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn rust_main(_hartid: usize, dtb: usize) -> ! {
     let mut uart = Uart::new(UART_BASE);
@@ -99,11 +94,12 @@ pub extern "C" fn rust_main(_hartid: usize, dtb: usize) -> ! {
     );
     let root_page=physical_allocator.alloc().unwrap();
     enable_mmu(root_page);
-    writeln!(uart, "MMU habilitada con tabla raíz en {:#x}", root_page).unwrap();
-    let page=unsafe { &mut *(root_page as *mut mmu::PageTable) };
-    page.map(UART_VIRT_BASE as u64, UART_BASE as u64, mmu::PteFlags::READ | mmu::PteFlags::WRITE | mmu::PteFlags::EXECUTE | mmu::PteFlags::VALID, &mut || physical_allocator.alloc()).unwrap();
-    page.map(0x1000_1000, 0x1000_1000, mmu::PteFlags::READ | mmu::PteFlags::WRITE | mmu::PteFlags::EXECUTE | mmu::PteFlags::VALID, &mut || physical_allocator.alloc()).unwrap();
-    page.map(0x1000_2000, 0x1000_2000, mmu::PteFlags::READ | mmu::PteFlags::WRITE | mmu::PteFlags::EXECUTE | mmu::PteFlags::VALID, &mut || physical_allocator.alloc()). unwrap();
+    uart= Uart::new(UART_VIRT_BASE);
+    let page = unsafe { &mut *(root_page as *mut mmu::PageTable) };
+    let mut alloc = || physical_allocator.alloc();
+    page.map(UART_VIRT_BASE as u64, UART_BASE as u64, mmu::PteFlags::READ | mmu::PteFlags::WRITE | mmu::PteFlags::EXECUTE | mmu::PteFlags::VALID, &mut alloc).unwrap();
+    page.map(0x1000_1000, 0x1000_1000, mmu::PteFlags::READ | mmu::PteFlags::WRITE | mmu::PteFlags::EXECUTE | mmu::PteFlags::VALID, &mut alloc).unwrap();
+    page.map(0x1000_2000, 0x1000_2000, mmu::PteFlags::READ | mmu::PteFlags::WRITE | mmu::PteFlags::EXECUTE | mmu::PteFlags::VALID, &mut alloc).unwrap();
     // let _ = write_uarts( "MMU habilitada con tabla raíz en {:#x}", root_page);
     let _ = writeln!(uart, "Escribe algo! El kernel hara eco.");
     let _ = writeln!(uart, "el device tree esta en {:#x}", fdt.total_size());
@@ -138,14 +134,14 @@ fn align_up(addr: usize, align: usize) -> usize {
 // Este es el código que se ejecuta cada vez que ocurre una interrupción
 fn uart_interrupt_handler() {
     // Reutilizamos una sola instancia
-    let mut uart = Uart::new(UART_BASE);
+    let mut uart = Uart::new(UART_VIRT_BASE);
 
     // Leemos todos los caracteres disponibles en la FIFO
     while let Some(c) = uart.get_char() {
         if c == b'\r' {
             let _ = writeln!(uart, "");
         } else {
-            uart.write_uart(c);
+            uart.put_char(c);
         }
     }
 }
@@ -181,6 +177,7 @@ pub extern "C" fn rust_trap_handler() {
             _ => {}
         }
     } else {
+        panic!("Unhandled exception");
         // Manejar excepciones aquí
     }
 }

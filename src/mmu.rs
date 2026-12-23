@@ -1,6 +1,6 @@
 use bitflags::bitflags;
 use core::arch::asm;
-use crate::physical_allocator;
+// use crate::physical_allocator;
 
 bitflags! {
     /// Banderas de permisos y estado para una PTE en RISC-V
@@ -133,9 +133,10 @@ pub fn enable_mmu(root_table_physical_addr: usize) {
     let mode = 8usize << 60;
     let asid = 0usize << 44; // Address Space ID (0 para el espacio del kernel)
     let satp_val = mode | asid | ppn;
-
+    
     // 4. Escribir en satp y purgar el TLB
     unsafe {asm!(
+        "sfence.vma",
         "csrw satp, {0}",
         "sfence.vma", // Invalida las entradas antiguas en el caché de traducción
         in(reg) satp_val,
