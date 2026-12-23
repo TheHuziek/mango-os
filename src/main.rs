@@ -4,12 +4,15 @@ use core::arch::{asm, global_asm};
 use core::fmt::Write;
 use core::panic::PanicInfo;
 use fdt::Fdt; // Importamos las herramientas de formateo
-
+use crate::proc::trap::{TrapFrame, SSTATUS_SPP};
 global_asm!(include_str!("asm/boot.S"));
 global_asm!(include_str!("asm/trapvector.S"));
 unsafe extern "C" {
     fn trap_vector();
+    fn user_trap_entry();
+    fn return_to_user(tf: *mut TrapFrame) -> !;
 }
+mod proc;
 mod shell;
 use crate::shell::{MinimalShell, RxRingBuffer};
 mod physical_allocator;
@@ -74,7 +77,6 @@ pub extern "C" fn rust_main(_hartid: usize, dtb: usize) -> ! {
     for region in memory.regions() {
         let start = region.starting_address as usize;
         let size = region.size.unwrap_or(0);
-        let _ = writeln!(uart, "start:{:#x} size:{:#x}", start, size);
         let alloc_start = if start <= kernel_end_addr {
                 // Si la RAM incluye al kernel, empezamos justo después, alineado a 4KB
                 align_up(kernel_end_addr, 4096)
@@ -87,31 +89,71 @@ pub extern "C" fn rust_main(_hartid: usize, dtb: usize) -> ! {
         // (tu Free List o Bitmap) para inicializarlo.
         // init_physical_allocator(start, size);
     }
-
-    let _ = writeln!(uart, "Escribe algo! El kernel hara eco.");
-    let _ = writeln!(uart, "el device tree esta en {:#x}", fdt.total_size());
-    let _ = writeln!(
-        uart,
-        "el kernel termina en {:#x}",
-        rust_main as *const () as usize
-    );
-    let root_page=physical_allocator.alloc().unwrap();
-    // enable_mmu(root_page);
-    uart= Uart::new(UART_BASE);
-    // let page = unsafe { &mut *(root_page as *mut mmu::PageTable) };
-    // let mut alloc = || physical_allocator.alloc();
-    // page.map(UART_VIRT_BASE as u64, UART_BASE as u64, mmu::PteFlags::READ | mmu::PteFlags::WRITE | mmu::PteFlags::EXECUTE | mmu::PteFlags::VALID, &mut alloc).unwrap();
-    // page.map(0x1000_1000, 0x1000_1000, mmu::PteFlags::READ | mmu::PteFlags::WRITE | mmu::PteFlags::EXECUTE | mmu::PteFlags::VALID, &mut alloc).unwrap();
-    // page.map(0x1000_2000, 0x1000_2000, mmu::PteFlags::READ | mmu::PteFlags::WRITE | mmu::PteFlags::EXECUTE | mmu::PteFlags::VALID, &mut alloc).unwrap();
-    // let _ = write_uarts( "MMU habilitada con tabla raíz en {:#x}", root_page);
-    let time = read_time();
-    let _ = writeln!(uart, "Tiempo actual: {}", time);
-    writeln!(uart, "MMU habilitada con tabla raíz en {:#x}", root_page).unwrap();
-    writeln!(uart, "satp: {}", read_satp()).unwrap();
     run_shell(&mut uart); 
     loop {
         unsafe { asm!("wfi") }
     }
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn rust_user_trap_handler(tf: *mut TrapFrame) -> *mut TrapFrame {
+    let frame = unsafe { &mut *tf };
+    let scause: usize;
+    let stval: usize;
+    unsafe {
+        core::arch::asm!("csrr {}, scause", out(reg) scause);
+        core::arch::asm!("csrr {}, stval", out(reg) stval);
+    }
+
+    let is_interrupt = (scause >> 63) != 0;
+    let code = scause & !(1usize << 63);
+
+    if !is_interrupt && code == 8 {
+        // ecall desde U-mode: convención Linux/RISC-V -> syscall en a7, args en a0..a5
+        let sys_nr = frame.a7;
+        let arg0 = frame.a0;
+        frame.a0 = dispatch_syscall(sys_nr, arg0);
+        frame.sepc = frame.sepc.wrapping_add(4); // Avanza tras `ecall`
+    } else {
+        // Page fault (12/13/15) o excepción no manejada: termina/aísla el proceso.
+        let _ = stval;
+        // En un scheduler real aquí marcarías TaskState::Exited y elegirías otro TrapFrame.
+        loop {
+            core::hint::spin_loop();
+        }
+    }
+
+    // Garantiza que `sret` siempre regrese a U-mode (SPP = 0).
+    frame.sstatus &= !SSTATUS_SPP;
+    tf
+}
+/// Instala `user_trap_entry` en `stvec` (modo Direct = 0).
+pub unsafe fn install_user_trap_vector() {
+    let addr = user_trap_entry as usize;
+    core::arch::asm!(
+        "csrw stvec, {addr}",
+        addr = in(reg) addr,
+        options(nostack, preserves_flags)
+    );
+}
+fn dispatch_syscall(nr: usize, arg0: usize) -> usize {
+    match nr {
+        // Ejemplo: write(fd=1, buf_ptr, len) o debug_putc(arg0)
+        0 => {
+            let _ = arg0;
+            0
+        }
+        _ => usize::MAX, // -ENOSYS
+    }
+}
+
+/// Lanza el primer proceso en U-mode.
+///
+/// # Safety
+/// - `tf` debe vivir en espacio alto del kernel (compartido en L2 256..512 del `user_satp`).
+/// - `entry_pc` y `user_sp` deben estar mapeados en el `AddressSpace` del proceso con `PTE_U`.
+pub unsafe fn launch_first_user_process(tf: *mut TrapFrame) -> ! {
+    install_user_trap_vector();
+    return_to_user(tf)
 }
 fn read_satp() -> usize {
     let val: usize;
